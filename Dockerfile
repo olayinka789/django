@@ -1,46 +1,63 @@
-# Stage 1: Builder
-FROM python:3.14-slim AS builder
+# syntax=docker/dockerfile:1
 
+# ==========================================
+# Stage 1: Builder (Chainguard Wolfi Dev)
+# ==========================================
+FROM cgr.dev/chainguard/python:latest-dev AS builder
+
+# Root required in builder to create /opt/venv and /app
+USER 0:0
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    libpq-dev \
-    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
 
+# Create isolated virtual environment
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
+# Install runtime dependencies and strip packaging tools (pip/setuptools/wheel)
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt && \
+    pip uninstall -y pip setuptools wheel 2>/dev/null || true && \
+    rm -rf /opt/venv/bin/pip*
 
-# Stage 2: Collect static files
-FROM builder AS static
+# Copy application source and pre-collect compressed WhiteNoise static assets
+COPY core ./core
+COPY myproject ./myproject
+COPY manage.py .
+RUN DJANGO_SETTINGS_MODULE=myproject.settings python manage.py collectstatic --noinput
 
-COPY . .
-RUN python manage.py collectstatic --noinput
-
-# Stage 3: Runtime
-FROM python:3.14-slim AS runtime
+# ==========================================
+# Stage 2: Runtime (Chainguard Distroless)
+# ==========================================
+FROM cgr.dev/chainguard/python:latest AS runtime
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq5 \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DJANGO_SETTINGS_MODULE=myproject.settings
 
-COPY . .
-COPY --from=static /app/staticfiles ./staticfiles
+# Immutable runtime filesystem: owned by root:root, read/exec only for non-root UID 65532
+COPY --from=builder --chown=root:root /opt/venv /opt/venv
+COPY --from=builder --chown=root:root /app/core ./core
+COPY --from=builder --chown=root:root /app/myproject ./myproject
+COPY --from=builder --chown=root:root /app/manage.py ./
+COPY --from=builder --chown=root:root /app/staticfiles ./staticfiles
 
-RUN useradd --create-home app && chown -R app:app /app
-USER app
+# Enforce non-root execution (Chainguard nonroot UID/GID)
+USER 65532:65532
 
 EXPOSE 8000
 
-CMD ["gunicorn", "myproject.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "4"]
+# Distroless exec-form healthcheck using Python stdlib (no shell/curl required)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/admin/login/', timeout=3)"]
+
+# Exec-form ENTRYPOINT ensures Gunicorn receives SIGTERM/SIGINT as PID 1
+ENTRYPOINT ["/opt/venv/bin/gunicorn"]
+CMD ["myproject.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "2", "--threads", "4", "--worker-tmp-dir", "/dev/shm", "--access-logfile", "-", "--error-logfile", "-"]
