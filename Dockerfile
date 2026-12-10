@@ -3,7 +3,7 @@
 # ==========================================
 # Stage 1: Builder (Chainguard Wolfi Dev)
 # ==========================================
-FROM cgr.dev/chainguard/python:latest-dev AS builder
+FROM cgr.dev/chainguard/python@sha256:3930eb9314f1eeeeafccf2e0f1c00e18e8468f49ae2a5a597e614e85d3b8d0e4 AS builder
 
 # Root required in builder to create /opt/venv and /app
 USER 0:0
@@ -18,9 +18,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install runtime dependencies and strip packaging tools (pip/setuptools/wheel)
+# Install runtime dependencies (+ tzdata for distroless zoneinfo) and strip packaging tools
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && \
+RUN pip install --no-cache-dir -r requirements.txt tzdata && \
     pip uninstall -y pip setuptools wheel 2>/dev/null || true && \
     rm -rf /opt/venv/bin/pip*
 
@@ -33,7 +33,7 @@ RUN DJANGO_SETTINGS_MODULE=myproject.settings python manage.py collectstatic --n
 # ==========================================
 # Stage 2: Runtime (Chainguard Distroless)
 # ==========================================
-FROM cgr.dev/chainguard/python:latest AS runtime
+FROM cgr.dev/chainguard/python@sha256:79e8f773b2fee7ff2dce522df8de46877411cf588a6d3b8180d0f925fec90d0a AS runtime
 
 WORKDIR /app
 
@@ -56,7 +56,7 @@ EXPOSE 8000
 
 # Distroless exec-form healthcheck using Python stdlib (no shell/curl required)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/usr/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/admin/login/', timeout=3)"]
+    CMD ["/opt/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/admin/login/', timeout=3)"]
 
 # Exec-form ENTRYPOINT ensures Gunicorn receives SIGTERM/SIGINT as PID 1
 ENTRYPOINT ["/opt/venv/bin/gunicorn"]
